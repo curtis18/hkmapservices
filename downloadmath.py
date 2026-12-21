@@ -7,13 +7,16 @@ from __future__ import annotations
 
 import json
 import os
-from urllib.parse import unquote, urlparse
+import zipfile
+from urllib.parse import parse_qs, unquote, urlparse
 
 
 PART_SUFFIX = ".part"
 SIDECAR_SUFFIX = ".part.json"
+LEDGER_NAME = ".hkmap-downloads.json"
 _SIDECAR_APP = "hkmapservices"
 _SIDECAR_FORMAT = 1
+_LEDGER_FORMAT = 1
 _SSL_CHAIN_HINTS = (
     "issuer certificate",
     "unable to verify the first certificate",
@@ -30,6 +33,45 @@ def is_valid_url(value) -> bool:
     except ValueError:
         return False
     return parsed.scheme in ("http", "https") and bool(parsed.netloc)
+
+
+def direct_download_filename(url: str):
+    """Return the Lands Department file name for a directDownload address.
+
+    ``productName=DOP1000-1963P&sheetName=T16-SW-11B&productFormat=TIFF``
+    becomes ``DOP1000-1963P_TIFF_16SW11B.zip``. Hyphens are removed from the
+    sheet, and a leading T is dropped. Any other address returns None.
+    """
+    text = str(url or "").strip()
+    try:
+        parsed = urlparse(text)
+    except ValueError:
+        return None
+    if not parsed.path.rstrip("/").casefold().endswith("directdownload"):
+        return None
+    query = parse_qs(parsed.query, keep_blank_values=False)
+    product = _query_value(query, "productName")
+    sheet = _query_value(query, "sheetName")
+    kind = _query_value(query, "productFormat")
+    if not product or not sheet or not kind:
+        return None
+    compact = sheet.replace("-", "")
+    if len(compact) > 1 and compact[:1] in ("T", "t"):
+        compact = compact[1:]
+    if not compact:
+        return None
+    name = f"{product}_{kind}_{compact}.zip"
+    cleaned = "".join("_" if character in '<>:"/\\|?*' else character for character in name).strip().rstrip(".")
+    if not cleaned or cleaned != os.path.basename(cleaned):
+        return None
+    return cleaned
+
+
+def _query_value(query: dict, key: str) -> str:
+    values = query.get(key) or []
+    if not values:
+        return ""
+    return str(values[0]).strip()
 
 
 def filename_from_disposition(header: str, url: str) -> str:
@@ -273,6 +315,141 @@ def discard_sidecar(folder: str, name: str) -> None:
         os.remove(sidecar_path(folder, name))
     except OSError:
         pass
+
+
+def ledger_path(folder: str) -> str:
+    """Return the record of finished downloads in a save folder."""
+    return os.path.join(folder, LEDGER_NAME)
+
+
+def load_ledger(folder: str) -> dict:
+    """Return finished URL records. A missing or unreadable record is empty."""
+    try:
+        with open(ledger_path(folder), "r", encoding="utf-8") as handle:
+            record = json.load(handle)
+    except (OSError, ValueError, TypeError):
+        return {}
+    if not isinstance(record, dict):
+        return {}
+    if record.get("app") != _SIDECAR_APP or record.get("format") != _LEDGER_FORMAT:
+        return {}
+    files = record.get("files")
+    if not isinstance(files, dict):
+        return {}
+    loaded = {}
+    for url, row in files.items():
+        if not isinstance(url, str) or not isinstance(row, dict):
+            continue
+        name = row.get("name")
+        try:
+            size = int(row.get("size"))
+        except (TypeError, ValueError):
+            continue
+        if _ledger_name_ok(name) and size >= 0:
+            loaded[url] = {"name": name, "size": size}
+    return loaded
+
+
+def store_ledger(folder: str, files: dict) -> bool:
+    """Write finished URL records atomically. Return whether the write succeeded."""
+    path = ledger_path(folder)
+    temporary = f"{path}.tmp"
+    try:
+        rows = {}
+        for url, row in files.items():
+            if not isinstance(url, str) or not isinstance(row, dict):
+                continue
+            name = row.get("name")
+            size = int(row.get("size"))
+            if _ledger_name_ok(name) and size >= 0:
+                rows[url] = {"name": name, "size": size}
+        record = {"app": _SIDECAR_APP, "format": _LEDGER_FORMAT, "files": rows}
+        with open(temporary, "w", encoding="utf-8") as handle:
+            json.dump(record, handle, ensure_ascii=False, sort_keys=True)
+        os.replace(temporary, path)
+        return True
+    except (OSError, TypeError, ValueError):
+        try:
+            os.remove(temporary)
+        except OSError:
+            pass
+        return False
+
+
+def remembered_name(folder: str, files: dict, url: str):
+    """Return the saved file name when that file is still the recorded size."""
+    row = files.get(str(url)) if isinstance(files, dict) else None
+    if not isinstance(row, dict):
+        return None
+    name = row.get("name")
+    try:
+        size = int(row.get("size"))
+    except (TypeError, ValueError):
+        return None
+    if not _ledger_name_ok(name) or size < 0:
+        return None
+    path = os.path.join(folder, name)
+    try:
+        if os.path.isfile(path) and os.path.getsize(path) == size:
+            return name
+    except OSError:
+        return None
+    return None
+
+
+def remember_download(files: dict, url: str, name: str, size: int) -> bool:
+    """Record a finished file. Return whether the record changed."""
+    text = str(url or "")
+    try:
+        recorded = int(size)
+    except (TypeError, ValueError):
+        return False
+    if not text or not _ledger_name_ok(name) or recorded < 0:
+        return False
+    row = {"name": name, "size": recorded}
+    if files.get(text) == row:
+        return False
+    files[text] = row
+    return True
+
+
+def zip_is_complete(path: str) -> bool:
+    """Return whether a zip ends with a readable archive directory and contains a file.
+
+    The directory sits at the end of the file, so a download that was cut off
+    fails this check. The member bytes are not unpacked.
+    """
+    try:
+        with zipfile.ZipFile(path) as archive:
+            return any(not info.is_dir() for info in archive.infolist())
+    except (OSError, RuntimeError, zipfile.BadZipFile):
+        return False
+
+
+def _ledger_name_ok(name) -> bool:
+    """Return whether a recorded name is one file in the save folder."""
+    if not isinstance(name, str) or name in ("", ".", ".."):
+        return False
+    return name == os.path.basename(name)
+
+
+class DownloadLedger:
+    """Finished URL records for one save folder, written after each new file."""
+
+    def __init__(self, folder: str):
+        self.folder = folder
+        self.files = {}
+        self.dirty = False
+
+    def load(self) -> None:
+        self.files = load_ledger(self.folder)
+
+    def save(self) -> None:
+        """Write the record when a file was added. A failed write is tried again later."""
+        if not self.dirty:
+            return
+        if store_ledger(self.folder, self.files):
+            self.dirty = False
 
 
 def publish_part(part: str, final: str) -> bool:

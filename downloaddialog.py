@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from qgis.PyQt.QtCore import QObject, QThread, pyqtSignal
+from qgis.PyQt.QtCore import QObject, QThread, QTimer, pyqtSignal
 from qgis.PyQt.QtWidgets import (
     QComboBox,
     QDialog,
@@ -153,6 +153,8 @@ class DownloadDialog(QDialog):
         if thread is not None and thread.isRunning():
             thread.quit()
             thread.wait(timeout_ms)
+        if self._running_kind == "download":
+            return
         self._running = False
         self._running_kind = None
         self._remove_bar()
@@ -225,7 +227,7 @@ class DownloadDialog(QDialog):
         self._set_busy(True)
         self._show_status(f"Downloading 1 of {len(urls)}", "ok")
         worker = DownloadWorker(urls, self._folder.text().strip(), proxies, self._stop)
-        self._start_worker(worker, self._on_download_finished)
+        self._start_download(worker)
 
     def _start_unzip(self) -> None:
         if self._running or (self._thread is not None and self._thread.isRunning()):
@@ -247,6 +249,15 @@ class DownloadDialog(QDialog):
         self._set_busy(True)
         self._show_status(f"Unzipping 1 of {len(names)}: {names[0]}", "ok")
         self._start_worker(UnzipWorker(folder), self._on_finished)
+
+    def _start_download(self, worker) -> None:
+        """Run the download on this thread so Qt's network objects stay with QGIS."""
+        self._worker = worker
+        self._thread = None
+        worker.progress.connect(self._show_status)
+        worker.finished.connect(self._on_download_finished)
+        worker.finished.connect(worker.deleteLater)
+        QTimer.singleShot(0, worker.run)
 
     def _start_worker(self, worker, finished_slot) -> None:
         """Move one worker to its own thread and connect the usual signals."""

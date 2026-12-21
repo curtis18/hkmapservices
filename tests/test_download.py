@@ -5,6 +5,7 @@ from __future__ import annotations
 import sys
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 
 
@@ -175,6 +176,80 @@ class DownloadMathTests(unittest.TestCase):
             index.add("other.tif")
             self.assertEqual(index.find("OTHER.TIF"), "other.tif")
             self.assertIn("Other.TIF", index)
+
+    def test_zip_directory_accepts_only_a_finished_archive(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            folder = Path(raw)
+            path = folder / "sheet.zip"
+            with zipfile.ZipFile(path, "w") as archive:
+                archive.writestr("sheet.txt", b"map")
+            self.assertTrue(downloadmath.zip_is_complete(str(path)))
+            data = path.read_bytes()
+            path.write_bytes(data[:-40])
+            self.assertFalse(downloadmath.zip_is_complete(str(path)))
+            (folder / "notes.txt").write_bytes(b"nope")
+            self.assertFalse(downloadmath.zip_is_complete(str(folder / "notes.txt")))
+            empty = folder / "empty.zip"
+            with zipfile.ZipFile(empty, "w"):
+                pass
+            self.assertFalse(downloadmath.zip_is_complete(str(empty)))
+
+    def test_remembered_file_matches_the_recorded_size(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            folder = Path(raw)
+            target = folder / "sheet.zip"
+            target.write_bytes(b"abc")
+            url = "https://example.com/sheet.zip"
+            files = {}
+            self.assertTrue(downloadmath.remember_download(files, url, "sheet.zip", 3))
+            self.assertFalse(downloadmath.remember_download(files, url, "sheet.zip", 3))
+            self.assertFalse(downloadmath.remember_download(files, url, "../sheet.zip", 3))
+            self.assertTrue(downloadmath.store_ledger(str(folder), files))
+            loaded = downloadmath.load_ledger(str(folder))
+            self.assertEqual(downloadmath.remembered_name(str(folder), loaded, url), "sheet.zip")
+            target.write_bytes(b"abcd")
+            self.assertIsNone(downloadmath.remembered_name(str(folder), loaded, url))
+            target.unlink()
+            self.assertIsNone(downloadmath.remembered_name(str(folder), loaded, url))
+            (folder / downloadmath.LEDGER_NAME).write_text("not json", encoding="utf-8")
+            self.assertEqual(downloadmath.load_ledger(str(folder)), {})
+
+    def test_ledger_round_trip_skips_a_same_size_file(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            folder = Path(raw)
+            (folder / "sheet.zip").write_bytes(b"abc")
+            url = "https://example.com/sheet.zip"
+            ledger = downloadmath.DownloadLedger(str(folder))
+            self.assertTrue(downloadmath.remember_download(ledger.files, url, "sheet.zip", 3))
+            ledger.dirty = True
+            ledger.save()
+            self.assertFalse(ledger.dirty)
+            again = downloadmath.DownloadLedger(str(folder))
+            again.load()
+            self.assertEqual(downloadmath.remembered_name(str(folder), again.files, url), "sheet.zip")
+            self.assertIsNone(downloadmath.remembered_name(str(folder), again.files, url + "/other"))
+
+    def test_direct_download_filename_uses_the_sheet(self) -> None:
+        url = (
+            "https://open.hkmapservice.gov.hk/OpenData/directDownload"
+            "?productName=DOP1000-1963P&sheetName=T16-SW-11B&&productFormat=TIFF"
+        )
+        self.assertEqual(
+            downloadmath.direct_download_filename(url),
+            "DOP1000-1963P_TIFF_16SW11B.zip",
+        )
+        plain = "https://example.com/maps/sheet.zip"
+        self.assertIsNone(downloadmath.direct_download_filename(plain))
+        missing = "https://open.hkmapservice.gov.hk/OpenData/directDownload?productName=DOP1000-1963P"
+        self.assertIsNone(downloadmath.direct_download_filename(missing))
+        self.assertIsNone(downloadmath.direct_download_filename(""))
+
+    def test_direct_download_filename_keeps_a_sheet_without_a_leading_t(self) -> None:
+        url = (
+            "https://example.com/OpenData/directDownload"
+            "?productName=A&sheetName=16-SW-11B&productFormat=TIFF"
+        )
+        self.assertEqual(downloadmath.direct_download_filename(url), "A_TIFF_16SW11B.zip")
 
 
 if __name__ == "__main__":

@@ -12,6 +12,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+import downloadmath
 import unzipfiles
 
 
@@ -171,6 +172,18 @@ class UnzipFolderTests(unittest.TestCase):
             text, kind = unzipfiles.unzip_folder(str(folder))
             self.assertEqual((folder / "photo.tif.part").read_bytes(), b"partial")
             self.assertIn("would replace a partial download", text)
+            self.assertEqual(kind, "error")
+
+    def test_download_record_is_never_replaced(self) -> None:
+        with self._folder() as raw:
+            folder = Path(raw)
+            record = folder / downloadmath.LEDGER_NAME
+            record.write_text('{"files":{}}', encoding="utf-8")
+            self.assertEqual(unzipfiles._LEDGER_NAME, downloadmath.LEDGER_NAME)
+            self._write_zip(folder / "photo.zip", {downloadmath.LEDGER_NAME: b"zip"})
+            text, kind = unzipfiles.unzip_folder(str(folder))
+            self.assertEqual(record.read_text(encoding="utf-8"), '{"files":{}}')
+            self.assertIn("would replace the download record", text)
             self.assertEqual(kind, "error")
 
     def test_corrupt_zip_leaves_no_partial_files(self) -> None:

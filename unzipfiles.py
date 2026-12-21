@@ -19,6 +19,7 @@ import zlib
 
 
 _STAGING_PREFIX = ".hkmap-unzip-"
+_LEDGER_NAME = ".hkmap-downloads.json"
 _COPY_BUFFER = 1024 * 1024
 _MAX_MEMBERS = 200_000
 _MAX_BYTES = 16 * 1024 * 1024 * 1024
@@ -272,6 +273,8 @@ def _target_problem(final: str, existing: dict):
         return f"would replace a zip file: {entry['name']}"
     if key.endswith(".part") or key.endswith(".part.json"):
         return f"would replace a partial download: {entry['name']}"
+    if key == _LEDGER_NAME:
+        return f"would replace the download record: {entry['name']}"
     return None
 
 

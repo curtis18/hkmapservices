@@ -1427,6 +1427,134 @@ def main() -> int:
         )
         if skip_outcome != "skipped" or os.path.exists(os.path.join(skip_folder, "resume.bin.part")):
             failures.append(f"a complete existing file was not skipped: {skip_outcome}")
+
+        from hkmapservices import downloadmath as downloadmath_module
+
+        class _QuietHandler(BaseHTTPRequestHandler):
+            calls = []
+
+            def log_message(self, *_args):
+                return None
+
+            def do_HEAD(self):
+                self.calls.append("HEAD")
+                self.send_response(500)
+                self.end_headers()
+
+            def do_GET(self):
+                self.calls.append("GET")
+                self.send_response(500)
+                self.end_headers()
+
+        class _Lines:
+            def __init__(self):
+                self.lines = []
+
+            def emit(self, text, _kind):
+                self.lines.append(text)
+
+        _QuietHandler.calls = []
+        recorded_server = ThreadingHTTPServer(("127.0.0.1", 0), _QuietHandler)
+        recorded_server.daemon_threads = True
+        threading.Thread(target=recorded_server.serve_forever, daemon=True).start()
+        recorded_url = f"http://127.0.0.1:{recorded_server.server_port}/sheet.zip"
+        recorded_folder = os.path.join(file_dir, "recorded-zip")
+        os.makedirs(recorded_folder, exist_ok=True)
+        recorded_bytes = b"already saved"
+        with open(os.path.join(recorded_folder, "sheet.zip"), "wb") as handle:
+            handle.write(recorded_bytes)
+        recorded_ledger = downloadmath_module.DownloadLedger(recorded_folder)
+        if not downloadmath_module.remember_download(
+            recorded_ledger.files, recorded_url, "sheet.zip", len(recorded_bytes)
+        ):
+            failures.append("recorded download was not stored")
+        recorded_ledger.dirty = True
+        recorded_ledger.save()
+        recorded_lines = _Lines()
+        recorded_manager = QNetworkAccessManager()
+        recorded_manager.setProxy(QNetworkProxy(no_proxy))
+        recorded_outcome = downloader_module._save_url(
+            recorded_manager,
+            recorded_url,
+            recorded_folder,
+            [False],
+            recorded_lines,
+            4,
+            10,
+            set(),
+            ledger=recorded_ledger,
+        )
+        recorded_server.shutdown()
+        recorded_server.server_close()
+        if recorded_outcome != "skipped" or _QuietHandler.calls:
+            failures.append(
+                f"recorded file was not skipped without a request: {recorded_outcome} {_QuietHandler.calls}"
+            )
+        if recorded_lines.lines != ["Skipping 4 of 10: sheet.zip"]:
+            failures.append(f"recorded skip status is {recorded_lines.lines!r}")
+        with open(os.path.join(recorded_folder, "sheet.zip"), "rb") as handle:
+            if handle.read() != recorded_bytes:
+                failures.append("recorded skip changed the saved file")
+
+        class _NamedHandler(BaseHTTPRequestHandler):
+            calls = []
+
+            def log_message(self, *_args):
+                return None
+
+            def do_HEAD(self):
+                self.calls.append("HEAD")
+                self.send_response(500)
+                self.end_headers()
+
+            def do_GET(self):
+                self.calls.append("GET")
+                self.send_response(500)
+                self.end_headers()
+
+        _NamedHandler.calls = []
+        named_server = ThreadingHTTPServer(("127.0.0.1", 0), _NamedHandler)
+        named_server.daemon_threads = True
+        threading.Thread(target=named_server.serve_forever, daemon=True).start()
+        named_url = (
+            f"http://127.0.0.1:{named_server.server_port}/OpenData/directDownload"
+            "?productName=DOP1000-1963P&sheetName=T16-SW-11B&&productFormat=TIFF"
+        )
+        named_folder = os.path.join(file_dir, "named-zip")
+        os.makedirs(named_folder, exist_ok=True)
+        named_bytes = b"already on disk"
+        named_file = "DOP1000-1963P_TIFF_16SW11B.zip"
+        with open(os.path.join(named_folder, named_file), "wb") as handle:
+            handle.write(named_bytes)
+        named_ledger = downloadmath_module.DownloadLedger(named_folder)
+        named_ledger.load()
+        named_lines = _Lines()
+        named_manager = QNetworkAccessManager()
+        named_manager.setProxy(QNetworkProxy(no_proxy))
+        named_outcome = downloader_module._save_url(
+            named_manager,
+            named_url,
+            named_folder,
+            [False],
+            named_lines,
+            2171,
+            2776,
+            set(),
+            ledger=named_ledger,
+        )
+        named_server.shutdown()
+        named_server.server_close()
+        if named_outcome != "skipped" or _NamedHandler.calls:
+            failures.append(
+                f"named file was not skipped without a request: {named_outcome} {_NamedHandler.calls}"
+            )
+        if named_lines.lines != [f"Skipping 2171 of 2776: {named_file}"]:
+            failures.append(f"named skip status is {named_lines.lines!r}")
+        named_ledger.save()
+        remembered = downloadmath_module.remembered_name(named_folder, named_ledger.files, named_url)
+        if remembered != named_file:
+            failures.append(f"named skip did not record {remembered!r}")
+
         range_server.shutdown()
         range_server.server_close()
 
@@ -1862,8 +1990,8 @@ def main() -> int:
         )
         if not 1000 < geographic_ground < 1060:
             failures.append(f"WGS84 scale width is {geographic_ground}, expected about 1030 m")
-        if not any("1.1.0" in child.text() for child in about.findChildren(QLabel)):
-            failures.append("about dialog version is not 1.1.0")
+        if not any("1.1.2" in child.text() for child in about.findChildren(QLabel)):
+            failures.append("about dialog version is not 1.1.2")
         converted_site = None
         converted_block = None
         converted_line = None

@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import time
 import zipfile
+import zlib
 
 from osgeo import gdal
 from qgis.PyQt.QtCore import QEventLoop, QObject, QTimer, QUrl, pyqtSignal
@@ -19,9 +20,11 @@ from qgis.core import QgsProviderRegistry, QgsVectorLayer
 from .compat import enum_member
 from .qgisproxy import proxy_endpoint
 from .downloadmath import (
+    DownloadLedger,
     FolderIndex,
     discard_part,
     discard_sidecar,
+    direct_download_filename,
     filename_from_disposition,
     finished_message,
     is_valid_url,
@@ -32,15 +35,19 @@ from .downloadmath import (
     range_start,
     range_total,
     read_sidecar,
+    remember_download,
+    remembered_name,
     ssl_failure_message,
     stopped_message,
     unique_filename,
     write_sidecar,
+    zip_is_complete,
 )
 
 
 _IDLE_TIMEOUT_SECONDS = 60.0
 _ZIP_SCAN_BYTES = 64 * 1024 * 1024
+_READ_CHUNK = 1024 * 1024
 
 
 class DownloadWorker(QObject):
@@ -71,43 +78,48 @@ class DownloadWorker(QObject):
         total = len(self._urls)
         folder_index = FolderIndex(self._folder)
         tls_failures = []
-        for index, url in enumerate(self._urls, start=1):
-            if self._stop[0]:
-                self.finished.emit(stopped_message(saved, skipped), "warn")
-                return
-            if not is_valid_url(url):
-                failed += 1
-                continue
-            manager.setProxy(self._proxies[index - 1] if index - 1 < len(self._proxies) else _empty_proxy())
-            name = filename_from_disposition("", url)
-            self.progress.emit(f"Downloading {index} of {total}: {name}", "ok")
-            outcome = _save_url(
-                manager,
-                url,
-                self._folder,
-                self._stop,
-                self.progress,
-                index,
-                total,
-                self._names,
-                folder_index,
-                failures=tls_failures,
-            )
-            if outcome == "stopped":
-                self.finished.emit(stopped_message(saved, skipped), "warn")
-                return
-            if outcome == "tls_failed":
-                failed_url, ssl_errors = tls_failures[-1] if tls_failures else (url, [])
-                remaining = total - index
-                self.finished.emit(ssl_failure_message(failed_url, ssl_errors, remaining), "error")
-                return
-            if outcome == "saved":
-                saved += 1
-            elif outcome == "skipped":
-                skipped += 1
-            else:
-                failed += 1
-        self.finished.emit(*finished_message(saved, skipped, failed, total))
+        ledger = DownloadLedger(self._folder)
+        ledger.load()
+        try:
+            for index, url in enumerate(self._urls, start=1):
+                if self._stop[0]:
+                    self.finished.emit(stopped_message(saved, skipped), "warn")
+                    return
+                if not is_valid_url(url):
+                    failed += 1
+                    continue
+                manager.setProxy(self._proxies[index - 1] if index - 1 < len(self._proxies) else _empty_proxy())
+                outcome = _save_url(
+                    manager,
+                    url,
+                    self._folder,
+                    self._stop,
+                    self.progress,
+                    index,
+                    total,
+                    self._names,
+                    folder_index,
+                    failures=tls_failures,
+                    ledger=ledger,
+                )
+                ledger.save()
+                if outcome == "stopped":
+                    self.finished.emit(stopped_message(saved, skipped), "warn")
+                    return
+                if outcome == "tls_failed":
+                    failed_url, ssl_errors = tls_failures[-1] if tls_failures else (url, [])
+                    remaining = total - index
+                    self.finished.emit(ssl_failure_message(failed_url, ssl_errors, remaining), "error")
+                    return
+                if outcome == "saved":
+                    saved += 1
+                elif outcome == "skipped":
+                    skipped += 1
+                else:
+                    failed += 1
+            self.finished.emit(*finished_message(saved, skipped, failed, total))
+        finally:
+            ledger.save()
 
 
 def database_fields(path: str) -> dict:
@@ -189,9 +201,20 @@ def _save_url(
     names: set,
     folder_index=None,
     failures=None,
+    ledger=None,
 ) -> str:
     if folder_index is None:
         folder_index = FolderIndex(folder)
+    known = _known_download(ledger, folder, url, names)
+    if known:
+        progress.emit(f"Skipping {index} of {total}: {known}", "ok")
+        return "skipped"
+    local = _local_direct_download(folder, url, names, folder_index)
+    if local:
+        progress.emit(f"Skipping {index} of {total}: {local}", "ok")
+        _remember(ledger, folder, url, local)
+        return "skipped"
+    progress.emit(f"Checking {index} of {total}", "ok")
     probe = _exchange(manager, url, None, None, stop, headers_only=True)
     if stop[0]:
         return "stopped"
@@ -213,15 +236,18 @@ def _save_url(
     )
     if stop[0]:
         return "stopped"
-    progress.emit(f"Downloading {index} of {total}: {name}", "ok")
     if action == "skip":
+        progress.emit(f"Skipping {index} of {total}: {name}", "ok")
+        _remember(ledger, folder, url, name)
         return "skipped"
+    progress.emit(f"Downloading {index} of {total}: {name}", "ok")
     final_path = os.path.join(folder, name)
     if action == "recover":
         if not publish_part(part_path(folder, name), final_path):
             return "failed"
         discard_sidecar(folder, name)
         folder_index.add(name)
+        _remember(ledger, folder, url, name)
         return "saved"
     part = part_path(folder, name)
     header = None
@@ -280,7 +306,52 @@ def _save_url(
         return "failed"
     discard_sidecar(folder, name)
     folder_index.add(name)
+    _remember(ledger, folder, url, name)
     return "saved"
+
+
+def _local_direct_download(folder: str, url: str, names: set, folder_index):
+    """Return a directDownload file already in the folder, and reserve its name.
+
+    The file is not opened. A missing or empty file is left for a real download.
+    """
+    predicted = direct_download_filename(url)
+    if not predicted or predicted.casefold() in names:
+        return None
+    existing = folder_index.find(predicted)
+    if not existing or existing.casefold() in names:
+        return None
+    path = os.path.join(folder, existing)
+    try:
+        if not os.path.isfile(path) or os.path.getsize(path) <= 0:
+            return None
+    except OSError:
+        return None
+    unique_filename(existing, names)
+    return existing
+
+
+def _known_download(ledger, folder: str, url: str, names: set):
+    """Return a recorded file name and reserve it, when the file is unchanged."""
+    if ledger is None:
+        return None
+    known = remembered_name(folder, ledger.files, url)
+    if not known or known.casefold() in names:
+        return None
+    unique_filename(known, names)
+    return known
+
+
+def _remember(ledger, folder: str, url: str, name: str) -> None:
+    """Remember a finished file so the next run can skip it."""
+    if ledger is None:
+        return
+    try:
+        size = os.path.getsize(os.path.join(folder, name))
+    except OSError:
+        return
+    if remember_download(ledger.files, url, name, size):
+        ledger.dirty = True
 
 
 def _record_tls_failure(failures, url: str, ssl_errors) -> None:
@@ -362,12 +433,15 @@ def _exchange(
         handle = open(path, mode)
     request = QNetworkRequest(QUrl(url))
     _allow_redirects(request)
+    _disable_cache(request)
     request.setRawHeader(b"Accept-Encoding", b"identity")
     if range_header:
         request.setRawHeader(b"Range", range_header.encode("ascii"))
     if if_range and not str(if_range).startswith("W/"):
         request.setRawHeader(b"If-Range", str(if_range).encode("latin-1", "replace"))
     reply = manager.head(request) if headers_only else manager.get(request)
+    if hasattr(reply, "setReadBufferSize"):
+        reply.setReadBufferSize(_READ_CHUNK)
     loop = QEventLoop()
     state = {
         "code": None,
@@ -375,6 +449,7 @@ def _exchange(
         "mismatch": False,
         "timed_out": False,
         "ssl_errors": [],
+        "write_error": None,
         "last": time.monotonic(),
     }
 
@@ -438,9 +513,7 @@ def _exchange(
                 state["rewritten"] = True
             elif code == 206 and wrong_start(range_start(content_range())):
                 return
-        data = bytes(reply.readAll())
-        if data:
-            handle.write(data)
+        _write_chunks(reply, handle, state)
 
     def on_tick() -> None:
         if stop[0]:
@@ -460,31 +533,37 @@ def _exchange(
     timer.start()
     try:
         _exec_loop(loop)
+        if handle is not None and not handle.closed:
+            if not stop[0] and not state["mismatch"] and not state["timed_out"] and state["write_error"] is None:
+                _write_chunks(reply, handle, state)
+        result = {
+            "error": _failed(reply, stop) or state["mismatch"] or state["timed_out"],
+            "length": _header_int(reply, b"Content-Length"),
+            "full": _full_length(reply),
+            "ranges": b"bytes" in bytes(reply.rawHeader(b"Accept-Ranges")).lower(),
+            "disposition": bytes(reply.rawHeader(b"Content-Disposition")).decode("utf-8", "replace"),
+            "etag": bytes(reply.rawHeader(b"ETag")).decode("latin-1", "replace"),
+            "range_start": range_start(content_range()),
+            "code": state["code"],
+            "mismatch": state["mismatch"],
+            "timed_out": state["timed_out"],
+            "ssl_errors": list(state["ssl_errors"]),
+            "tls_error": bool(state["ssl_errors"])
+            or reply.error() == enum_member(QNetworkReply, "NetworkError", "SslHandshakeFailedError"),
+        }
+        if not headers_only and state["code"] not in (200, 206, None):
+            result["error"] = True
     finally:
         timer.stop()
         if handle is not None and not handle.closed:
-            rest = bytes(reply.readAll())
-            if rest and not stop[0] and not state["mismatch"] and not state["timed_out"]:
-                handle.write(rest)
-            handle.close()
-    result = {
-        "error": _failed(reply, stop) or state["mismatch"] or state["timed_out"],
-        "length": _header_int(reply, b"Content-Length"),
-        "full": _full_length(reply),
-        "ranges": b"bytes" in bytes(reply.rawHeader(b"Accept-Ranges")).lower(),
-        "disposition": bytes(reply.rawHeader(b"Content-Disposition")).decode("utf-8", "replace"),
-        "etag": bytes(reply.rawHeader(b"ETag")).decode("latin-1", "replace"),
-        "range_start": range_start(content_range()),
-        "code": state["code"],
-        "mismatch": state["mismatch"],
-        "timed_out": state["timed_out"],
-        "ssl_errors": list(state["ssl_errors"]),
-        "tls_error": bool(state["ssl_errors"])
-        or reply.error() == enum_member(QNetworkReply, "NetworkError", "SslHandshakeFailedError"),
-    }
-    if not headers_only and state["code"] not in (200, 206, None):
-        result["error"] = True
-    reply.deleteLater()
+            try:
+                handle.close()
+            except OSError as exc:
+                if state["write_error"] is None:
+                    state["write_error"] = exc
+        _release_reply(reply, timer)
+    if state["write_error"] is not None:
+        raise state["write_error"]
     return result
 
 
@@ -496,23 +575,44 @@ def _failed(reply, stop: list) -> bool:
 
 
 def _file_complete(path: str, name: str, expected: int, stop=None) -> bool:
+    """Return whether a file already in the folder can be left alone.
+
+    A zip is complete when its archive directory opens. That directory is at
+    the end of the file, so this does not unpack the members. A TIFF whose
+    size matches the server length is left alone without opening GDAL.
+    """
+    lowered = name.casefold()
+    if lowered.endswith(".zip"):
+        return zip_is_complete(path)
+    if lowered.endswith(".tif") or lowered.endswith(".tiff"):
+        if _size_matches(path, expected):
+            return True
+        return _tiff_ok(path, stop)
+    return _size_matches(path, expected)
+
+
+def _download_ok(path: str, name: str, expected: int, stop=None) -> bool:
+    """Return whether bytes just written can be moved into place."""
     lowered = name.casefold()
     if lowered.endswith(".zip"):
         return _zip_ok(path, stop)
     if lowered.endswith(".tif") or lowered.endswith(".tiff"):
         return _tiff_ok(path, stop)
     if expected is None or expected < 0:
-        return False
-    return os.path.isfile(path) and os.path.getsize(path) == expected
+        try:
+            return os.path.isfile(path) and os.path.getsize(path) > 0
+        except OSError:
+            return False
+    return _size_matches(path, expected)
 
 
-def _download_ok(path: str, name: str, expected: int, stop=None) -> bool:
-    lowered = name.casefold()
-    if lowered.endswith(".zip") or lowered.endswith(".tif") or lowered.endswith(".tiff"):
-        return _file_complete(path, name, expected, stop)
+def _size_matches(path: str, expected: int) -> bool:
     if expected is None or expected < 0:
-        return os.path.isfile(path) and os.path.getsize(path) > 0
-    return os.path.isfile(path) and os.path.getsize(path) == expected
+        return False
+    try:
+        return os.path.isfile(path) and os.path.getsize(path) == expected
+    except OSError:
+        return False
 
 
 def _full_length(reply) -> int:
@@ -552,12 +652,13 @@ def _zip_ok(path: str, stop=None) -> bool:
                     if scanned >= _ZIP_SCAN_BYTES:
                         return True
             return True
-    except (OSError, RuntimeError, zipfile.BadZipFile):
+    except (OSError, RuntimeError, zipfile.BadZipFile, zlib.error):
         return False
 
 
 def _tiff_ok(path: str, stop=None) -> bool:
     """Open the TIFF and read a small window near the end of each band."""
+    dataset = None
     try:
         dataset = gdal.Open(path)
         if dataset is None or dataset.RasterCount < 1:
@@ -575,7 +676,14 @@ def _tiff_ok(path: str, stop=None) -> bool:
     except Exception:
         return False
     finally:
-        dataset = None
+        if dataset is not None:
+            close = getattr(dataset, "Close", None)
+            if close is not None:
+                try:
+                    close()
+                except Exception:
+                    pass
+            dataset = None
 
 
 def _header_int(reply, name: bytes) -> int:
@@ -586,6 +694,61 @@ def _header_int(reply, name: bytes) -> int:
         return int(text)
     except ValueError:
         return -1
+
+
+def _write_chunks(reply, handle, state) -> None:
+    """Write the reply in fixed pieces so one file cannot fill memory."""
+    if state.get("write_error") is not None:
+        return
+    try:
+        while _reply_readable(reply):
+            available = int(reply.bytesAvailable())
+            chunk = reply.read(min(_READ_CHUNK, available))
+            if not chunk:
+                return
+            handle.write(bytes(chunk))
+    except OSError as exc:
+        state["write_error"] = exc
+        reply.abort()
+
+
+def _reply_readable(reply) -> bool:
+    """Return whether the reply can be read without touching a closed device."""
+    is_open = getattr(reply, "isOpen", None)
+    if is_open is not None and not is_open():
+        return False
+    try:
+        return int(reply.bytesAvailable()) > 0
+    except (TypeError, ValueError):
+        return False
+
+
+def _disable_cache(request) -> None:
+    """Ask Qt not to keep a second copy of the transfer."""
+    load_attribute = enum_member(QNetworkRequest, "Attribute", "CacheLoadControlAttribute")
+    always_network = enum_member(QNetworkRequest, "CacheLoadControl", "AlwaysNetwork")
+    request.setAttribute(load_attribute, always_network)
+    save_attribute = enum_member(QNetworkRequest, "Attribute", "CacheSaveControlAttribute")
+    request.setAttribute(save_attribute, False)
+
+
+def _release_reply(reply, timer) -> None:
+    """Drop the reply and its timer before the next file starts."""
+    timer.stop()
+    _disconnect(timer.timeout)
+    _disconnect(reply.metaDataChanged)
+    _disconnect(reply.readyRead)
+    _disconnect(reply.sslErrors)
+    _disconnect(reply.finished)
+    reply.deleteLater()
+    timer.deleteLater()
+
+
+def _disconnect(signal) -> None:
+    try:
+        signal.disconnect()
+    except (TypeError, RuntimeError):
+        pass
 
 
 def _allow_redirects(request) -> None:
